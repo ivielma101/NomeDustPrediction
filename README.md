@@ -61,7 +61,8 @@ These are one-hour-ahead results. When a single forecast is issued and PM10 hist
 ## Physics guidance
 
 The event classifier is trained with LightGBM monotone constraints (`MONOTONE` in `nome_dust_model.py`): event probability cannot fall as wind or dryness increases, and cannot rise with humidity, rain or snow.
-Without them the classifier moved the wrong way in 18.6% of validation hours when wind was raised by 2 m/s and in 14.2% when humidity was raised by 15 points; with them, 0% and 0.3%.
+
+Without them the classifier moved the wrong way in 18.6% of validation hours when wind was raised by 2 km/h (about 0.6 m/s) and in 14.2% when humidity was raised by 15 points; with them, 0% and 0.3%.
 AUC and Brier score are unchanged and F1 is higher (0.844 to 0.865). LightGBM does not support monotone constraints for the quantile regressors.
 
 ## Freeze-thaw override (off by default)
