@@ -6,7 +6,7 @@ The model is a two-stage gradient-boosting framework:
 - a calibrated LightGBM classifier gives the probability that PM10 reaches 50 µg/m³;
 - three LightGBM quantile regressors give the p10, p50 and p90 of PM10 (an 80% prediction interval).
 
-The same code trains the model, produces every result in the paper (`manuscript/`), and serves the live app.
+The same code trains the model and serves the live app.
 
 ## Project layout
 
@@ -24,7 +24,6 @@ The same code trains the model, produces every result in the paper (`manuscript/
 | `weather_openmeteo_archive.json` | Open-Meteo hourly reanalysis for Nome used in training (UTC). |
 | `models/` | Trained model (`dust_model.joblib`) and its metadata. |
 | `results/` | Paper results (`results.json`), per-hour validation predictions and figures. |
-| `manuscript/` | Paper source (`.tex`, `.bib`), PDF and figures. |
 
 ## Quick start
 
