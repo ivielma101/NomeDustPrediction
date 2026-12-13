@@ -4,8 +4,10 @@ Nome Dust Risk Prediction API
 =============================
 
 Integrates:
-- ML-based dust classifier and PM10 regressor (v2)
-- Physics override for frozen ground
+- Two-stage dust model: calibrated LightGBM event classifier plus p10/p50/p90
+  quantile regressors (nome_dust_model.py, trained by train.py)
+- Optional frozen-ground physics override, off by default
+  (nome_dust_model.APPLY_PHYSICS_OVERRIDE)
 - Road-specific forecasts
 - Real-time weather from Open-Meteo (no API key needed)
 
@@ -27,6 +29,7 @@ from typing import Dict, Any, Optional, List
 import os
 import requests
 from datetime import datetime, timezone, timedelta
+from nome_dust_model import APPLY_PHYSICS_OVERRIDE
 import logging
 from threading import Lock
 import numpy as np
@@ -69,7 +72,7 @@ def _get_ml_forecast_system():
                 logger.info("ML models loaded successfully")
             else:
                 logger.warning(f"Model directory not found: {model_dir}")
-                raise FileNotFoundError("ML models not found. Train first with nome_dust_ml_model_v2.py")
+                raise FileNotFoundError("ML models not found. Train first with: python train.py")
             
             # Load roads
             roads_file = Path("nome.geojson")
@@ -252,7 +255,7 @@ def root():
 @app.get("/api")
 def api_info():
     """API info endpoint."""
-    return {"message": "Nome Dust Risk Prediction API v2.0", "status": "running"}
+    return {"message": "Nome Dust Risk Prediction API v3.0", "status": "running"}
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -605,14 +608,14 @@ async def _generate_weather_based_forecast(hours: int) -> dict:
             # Get temperature for this hour
             temp_c = weather.get('hourly_temps', {}).get(h, -10)
             
-            # Physics-based prediction
-            if temp_c < -5:
+            # Physics-based prediction (frozen-ground rule only when enabled)
+            if APPLY_PHYSICS_OVERRIDE and temp_c < -5:
                 # Frozen ground
                 pm10 = 0
                 risk = "GREEN"
                 physics = "frozen_ground"
                 is_frozen = True
-            elif temp_c < 2:
+            elif APPLY_PHYSICS_OVERRIDE and temp_c < 2:
                 # Partial thaw
                 thaw_factor = (temp_c + 5) / 7
                 pm10 = 30 * thaw_factor  # Base dust level scaled
@@ -714,8 +717,8 @@ async def _generate_fallback_forecast(hours: int) -> dict:
             'severity_p90': 0,
             'temperature_c': -10,  # Default cold temp
             'dust_probability': 0,
-            'physics_override': 'frozen_ground',
-            'is_frozen': True,
+            'physics_override': 'unavailable',
+            'is_frozen': False,
         })
     
     return {
@@ -747,8 +750,8 @@ async def _generate_fallback_forecast_data(hours: int) -> dict:
             'pm10_upper': 0,
             'risk_level': 'GREEN',
             'dust_probability': 0,
-            'physics_override': 'frozen_ground',
-            'is_frozen': True,
+            'physics_override': 'unavailable',
+            'is_frozen': False,
         })
     
     return {
@@ -783,19 +786,19 @@ async def _generate_weather_based_daily_forecast(days: int) -> dict:
             for h in range(d * 24, (d + 1) * 24):
                 temp_c = weather.get('hourly_temps', {}).get(h, -10)
                 day_temps.append(temp_c)
-                if temp_c < -5:
+                if APPLY_PHYSICS_OVERRIDE and temp_c < -5:
                     day_frozen_hours += 1
             
             temp_mean = np.mean(day_temps) if day_temps else -10
             temp_max = max(day_temps) if day_temps else -10
             temp_min = min(day_temps) if day_temps else -10
             
-            # Physics-based prediction
-            if temp_mean < -5:
+            # Physics-based prediction (frozen-ground rule only when enabled)
+            if APPLY_PHYSICS_OVERRIDE and temp_mean < -5:
                 pm10_mean = 0
                 risk = "GREEN"
                 physics = "frozen_ground"
-            elif temp_mean < 2:
+            elif APPLY_PHYSICS_OVERRIDE and temp_mean < 2:
                 thaw_factor = (temp_mean + 5) / 7
                 pm10_mean = 30 * thaw_factor
                 risk = _risk_from_pm10(pm10_mean)
@@ -894,8 +897,8 @@ async def _generate_fallback_daily_forecast(days: int) -> dict:
             'aqi_category': 'Good',
             'aqi_color': 'GREEN',
             'dust_probability_mean': 0,
-            'frozen_hours': 24,
-            'physics_status': 'frozen_ground',
+            'frozen_hours': 0,
+            'physics_status': 'unavailable',
         })
     
     return {
@@ -949,8 +952,8 @@ async def _generate_fallback_daily_forecast_data(days: int) -> dict:
             'aqi_category': 'Good',
             'aqi_color': 'GREEN',
             'dust_probability_mean': 0,
-            'frozen_hours': 24,
-            'physics_status': 'frozen_ground',
+            'frozen_hours': 0,
+            'physics_status': 'unavailable',
         })
     
     return {
@@ -1109,6 +1112,11 @@ async def predict_manual(request: ManualOverrideRequest):
             # Simulation mode - ignore frozen ground
             is_frozen = False
             physics_override = "simulation_mode"
+            thaw_factor = 1.0
+        elif not APPLY_PHYSICS_OVERRIDE:
+            # Frozen-ground override switched off (default)
+            is_frozen = False
+            physics_override = "normal"
             thaw_factor = 1.0
         else:
             is_frozen = temp_c < -5.0

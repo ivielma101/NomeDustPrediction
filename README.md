@@ -1,545 +1,102 @@
 # Nome Dust Risk Prediction System
 
-A machine learning-powered forecasting system for predicting dust emissions from roads in Nome, Alaska.
+Hourly PM10 road-dust forecasts for Nome, Alaska, up to 72 hours ahead, with a road-level map.
 
+The model is a two-stage gradient-boosting framework:
+- a calibrated LightGBM classifier gives the probability that PM10 reaches 50 µg/m³;
+- three LightGBM quantile regressors give the p10, p50 and p90 of PM10 (an 80% prediction interval).
 
-## Overview
+The same code trains the model, produces every result in the paper (`manuscript/`), and serves the live app.
 
-This system combines **machine learning models** trained on historical PM10 data with **physics-based rules** (frozen ground detection) to provide accurate, real-time dust predictions for Nome's road network.
+## Project layout
 
-### Key Features
+| Path | Purpose |
+|---|---|
+| `nome_dust_model.py` | The 103 features, the model class and the physics switch. Shared by training and the app. |
+| `train.py` | Trains the model, writes `models/`, and reproduces every table and figure in the paper into `results/`. |
+| `figures.py` | Paper figures 2-8. |
+| `app.py` | FastAPI server (API plus the map page). |
+| `nome_dust_integrated.py` | Builds live forecasts from Open-Meteo weather and the trained model. |
+| `nome_dust_forecast_production.py` | Road network classification used for road-level forecasts. |
+| `index.html`, `map_script.js`, `nome.geojson` | Map front end and Nome road network. |
+| `Nome-Hourly-Data.csv` | ADEC hourly PM10 record (13,016 hours, May 2024 - Nov 2025). |
+| `Nome-Daily-Data.csv` | ADEC daily summary. |
+| `weather_openmeteo_archive.json` | Open-Meteo hourly reanalysis for Nome used in training (UTC). |
+| `models/` | Trained model (`dust_model.joblib`) and its metadata. |
+| `results/` | Paper results (`results.json`), per-hour validation predictions and figures. |
+| `manuscript/` | Paper source (`.tex`, `.bib`), PDF and figures. |
 
-- 🌡️ **Real-time weather integration** via Open-Meteo API (no API key required)
-- 🤖 **ML-powered predictions** using LightGBM classifiers and regressors
-- ❄️ **Frozen ground physics override** - automatically detects when dust emission is impossible
-- 🗺️ **Interactive map** with road-specific risk levels
-- 📊 **24-hour forecasts** with uncertainty quantification
-- ⚙️ **Manual override mode** for what-if scenario analysis
-- 🧪 **Simulation mode** to test predictions ignoring frozen ground
-
----
-
-## Table of Contents
-
-1. [Installation](#installation)
-2. [Quick Start](#quick-start)
-3. [System Architecture](#system-architecture)
-4. [API Endpoints](#api-endpoints)
-5. [Frontend Interface](#frontend-interface)
-6. [ML Model Details](#ml-model-details)
-7. [Physics Override](#physics-override)
-8. [Configuration](#configuration)
-9. [Troubleshooting](#troubleshooting)
-
----
-
-## Installation
-
-### Prerequisites
-
-- Python 3.9+
-- pip package manager
-
-### Setup
+## Quick start
 
 ```bash
-# Clone or navigate to project directory
-cd DustTool
-
-# Create virtual environment (recommended)
-python -m venv .venv
-source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-
-# Install dependencies
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+
+python train.py        # about 2 minutes; writes models/ and results/
+python app.py          # API at http://localhost:8000
+./run.sh               # API plus the map at http://localhost:8080/index.html
 ```
 
-### Required Files
-
-Ensure these files are in your project directory:
-
-| File | Description |
-|------|-------------|
-| `app.py` | FastAPI backend server |
-| `index.html` | Frontend HTML interface |
-| `map_script.js` | Frontend JavaScript logic |
-| `nome.geojson` | Road network data |
-| `nome_dust_ml_model_v2.py` | ML model training code |
-| `nome_dust_integrated_v2.py` | Integrated forecast system |
-| `models/` | Directory containing trained models |
-| `NomeHourlyData.csv` | Historical PM10 data (for training) |
-
----
-
-## Quick Start
-
-### 1. Train Models (if not already trained)
-
-```bash
-python nome_dust_ml_model_v2.py --pm-data NomeHourlyData.csv
-```
-
-This creates the `models/` directory with:
-- `classifier.joblib` - Dust event classifier
-- `regressor.joblib` - PM10 concentration predictor
-
-### 2. Start the Server
-
-```bash
-python app.py
-```
-
-Server starts at `http://localhost:8000`
-
-### 3. Open the Interface
-
-Navigate to `http://localhost:8000` in your browser.
-
----
-
-## System Architecture
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                        Frontend (Browser)                        │
-│  ┌─────────────┐  ┌─────────────┐  ┌─────────────────────────┐  │
-│  │ Control     │  │ Info Panel  │  │ Map (MapLibre GL)       │  │
-│  │ Panel       │  │ - Weather   │  │ - Road colors           │  │
-│  │ - Settings  │  │ - PM10      │  │ - Click popups          │  │
-│  │ - Sliders   │  │ - Risk      │  │ - Heatmap view          │  │
-│  └─────────────┘  └─────────────┘  └─────────────────────────┘  │
-└─────────────────────────────────────────────────────────────────┘
-                              │
-                              ▼ HTTP/REST
-┌─────────────────────────────────────────────────────────────────┐
-│                     Backend (FastAPI - app.py)                   │
-│  ┌─────────────┐  ┌─────────────┐  ┌─────────────────────────┐  │
-│  │ /nowcast    │  │ /forecast   │  │ /predict/manual         │  │
-│  │ /weather    │  │ /aqi        │  │ /health                 │  │
-│  └─────────────┘  └─────────────┘  └─────────────────────────┘  │
-└─────────────────────────────────────────────────────────────────┘
-                              │
-                              ▼
-┌─────────────────────────────────────────────────────────────────┐
-│              ML System (nome_dust_integrated_v2.py)              │
-│  ┌─────────────┐  ┌─────────────┐  ┌─────────────────────────┐  │
-│  │ Classifier  │  │ Regressor   │  │ Physics Override        │  │
-│  │ (LightGBM)  │  │ (LightGBM)  │  │ (Frozen Ground)         │  │
-│  └─────────────┘  └─────────────┘  └─────────────────────────┘  │
-└─────────────────────────────────────────────────────────────────┘
-                              │
-                              ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                    External APIs                                 │
-│  ┌─────────────────────────────────────────────────────────┐    │
-│  │ Open-Meteo (Weather Forecast) - No API Key Required     │    │
-│  │ https://api.open-meteo.com/v1/forecast                  │    │
-│  └─────────────────────────────────────────────────────────┘    │
-└─────────────────────────────────────────────────────────────────┘
-```
-
----
-
-## API Endpoints
-
-### Health Check
-
-```http
-GET /health
-```
-
-Returns system status and model availability.
-
-### Weather
-
-```http
-GET /weather/{location}
-```
-
-Returns current weather conditions from Open-Meteo.
-
-**Response:**
-```json
-{
-  "success": true,
-  "weather": {
-    "tavg_c": -19.6,
-    "humidity": 63,
-    "wind_speed_sustained": 1.7,
-    "description": "Clear"
-  }
-}
-```
-
-### Nowcast (Current Conditions)
-
-```http
-GET /nowcast/latest
-```
-
-Returns current dust prediction with physics override status.
-
-**Response:**
-```json
-{
-  "success": true,
-  "base": {
-    "timestamp": "2025-12-28T21:00:00",
-    "temp_c": -19.6,
-    "wind": 1.7,
-    "hum": 63,
-    "pm10": 0.0,
-    "dust_prob": 0.0,
-    "risk_level": "GREEN",
-    "physics_override": "frozen_ground",
-    "is_frozen": true
-  },
-  "roads": [...]
-}
-```
-
-### 24-Hour Forecast
-
-```http
-GET /forecast/24h
-GET /forecast/{hours}
-```
-
-Returns hourly forecasts with uncertainty bounds.
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "forecasts": [
-      {
-        "horizon_hours": 0,
-        "temperature_c": -19.6,
-        "pm10_p10": 0.0,
-        "pm10_p50": 0.0,
-        "pm10_p90": 0.0,
-        "risk_p50": "GREEN",
-        "physics_override": "frozen_ground",
-        "is_frozen": true
-      }
-    ]
-  }
-}
-```
-
-### Manual Override Prediction
-
-```http
-POST /predict/manual
-```
-
-Calculate predictions using user-specified parameters.
-
-**Request Body:**
-```json
-{
-  "traffic_volume": "High",
-  "days_since_grading": 60,
-  "days_since_suppressant": 120,
-  "atv_activity": "High",
-  "snow_cover": 0,
-  "ignore_frozen": false
-}
-```
-
-**Response:** Same format as nowcast with `mode: "manual_override"`.
-
----
-
-## Frontend Interface
-
-### Panels
-
-| Panel | Location | Description |
-|-------|----------|-------------|
-| **Global Settings** | Top-left | Adjust parameters for manual override |
-| **Info Panel** | Top-right | Shows current conditions, PM10, risk level |
-| **Map** | Center | Interactive road map with color-coded risk |
-| **Legend** | Bottom-right | Map view toggles and risk level key |
-| **Forecast** | Bottom | 24-hour forecast table and chart |
-
-### Global Settings Parameters
-
-| Parameter | Range | Effect |
-|-----------|-------|--------|
-| Traffic Volume | Low/Medium/High | More traffic = more dust |
-| Days Since Grading | 0-60 | Fresh grading = less dust |
-| Days Since Suppressant | 0-120 | Recent suppressant = less dust |
-| ATV Activity | Low/Medium/High | ATVs disturb road surface |
-| Snow Cover | Yes/No | Snow suppresses all dust |
-| 🧪 Simulation Mode | On/Off | Ignore frozen ground physics |
-
-### Map Color Coding
-
-| Color | Risk Level | Dust Score |
-|-------|------------|------------|
-| 🟢 Green | Low | ≤ 0.25 |
-| 🟡 Yellow | Moderate | 0.25 - 0.55 |
-| 🔴 Red | High | > 0.55 |
-
-### Road Popup Information
-
-When clicking on a road:
-
-```
-Nome-Council Road
-─────────────────────
-Surface: unpaved
-Type: secondary
-─────────────────────
-Dust Score: 0.000
-Risk Level: Green
-Source: Nowcast
-Confidence: 33%
-Base Score: 0.000
-─────────────────────
-❄️ Frozen Ground - No Dust
-─────────────────────
-🤖 ML Prediction
-```
-
-### 24-Hour Forecast Table
-
-| Column | Description |
-|--------|-------------|
-| Hour | Hours ahead (+0h to +23h) |
-| Time | Actual local time (Nome timezone) |
-| Temp | Forecasted temperature from Open-Meteo |
-| PM10 | Predicted PM10 concentration (µg/m³) |
-| Range | Uncertainty range (p10-p90) |
-| Risk | Risk badge (Low/Moderate/High) |
-| Status | Physics status (❄️ Frozen / 🌡️ Thawing / ✓ Normal) |
-
-### Forecast Summary Stats
-
-| Stat | Description |
-|------|-------------|
-| **PM10 Range** | Min-Max PM10 across all forecast hours |
-| **Avg Severity** | Average dust severity score (0-100) |
-| **Risk Hours** | Count of hours in each risk category |
-| **Status** | Overall forecast status (❄️ All Frozen / ✓ Active) |
-
----
-
-## ML Model Details
-
-### Training Data
-
-- **Source:** Nome Hourly PM10 measurements
-- **Records:** ~13,000+ hours
-- **Features:** 47 engineered features
-
-### Model Architecture
-
-| Component | Algorithm | Purpose |
-|-----------|-----------|---------|
-| Classifier | LightGBM (Binary) | Detect dust events (Yes/No) |
-| Regressor | LightGBM (Quantile) | Predict PM10 concentration |
-
-### Key Features Used
-
-1. **Temporal:** Hour, day of week, month, season
-2. **Lagged PM10:** 1h, 3h, 6h, 12h, 24h previous values
-3. **Rolling Stats:** Mean, max, std over 6h/24h windows
-4. **Weather:** Temperature, humidity, wind speed
-5. **Interactions:** Wind × dry conditions, etc.
-
-### Performance Metrics
-
-| Metric | Value |
-|--------|-------|
-| Classifier AUC | 0.958 |
-| Classifier Precision | 80.9% |
-| Classifier Recall | 87.1% |
-| Regressor MAE | 27.3 µg/m³ |
-| 80% Coverage | 79.6% |
-
----
-
-## Physics Override
-
-### Frozen Ground Logic
-
-The system applies physics-based rules that override ML predictions:
-
-| Temperature | Status | Dust Factor | Reason |
-|-------------|--------|-------------|--------|
-| < -5°C | Frozen | 0.0 (none) | Ground frozen solid |
-| -5°C to 2°C | Partial Thaw | 0.0 - 1.0 | Gradual transition |
-| > 2°C | Normal | 1.0 (full ML) | Ground can emit dust |
-
-### Why This Matters
-
-At temperatures below -5°C:
-- Soil moisture is **frozen solid**
-- Particles are **bound by ice crystals**
-- No mechanical action (traffic, wind) can create airborne dust
-- This is **fundamental physics**, not a model limitation
-
-### Simulation Mode
-
-Enable "🧪 Simulation Mode" in the Global Settings to:
-- Bypass frozen ground physics
-- Test what-if scenarios
-- Plan for future conditions
-- Train operators during winter
-
----
-
-## Configuration
-
-### Environment Variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `PORT` | 8000 | Server port |
-| `HOST` | 0.0.0.0 | Server host |
-
-### Physics Thresholds
-
-In `nome_dust_integrated_v2.py`:
-
-```python
-FROZEN_TEMP_THRESHOLD = -5.0    # Below this = no dust
-FROZEN_TRANSITION_HIGH = 2.0    # Above this = full ML
-PM10_YELLOW_THRESHOLD = 50.0    # µg/m³ for Yellow risk
-PM10_RED_THRESHOLD = 150.0      # µg/m³ for Red risk
-```
-
----
-
-## Troubleshooting
-
-### Common Issues
-
-#### 1. "Models not loaded" error
-
-```bash
-# Train models first
-python nome_dust_ml_model_v2.py --pm-data NomeHourlyData.csv
-
-# Verify models exist
-ls models/
-# Expected: classifier.joblib, regressor.joblib
-```
-
-#### 2. All roads show Green but expected dust
-
-Check if ground is frozen:
-- Look for "❄️ Frozen Ground" in Info Panel
-- Temperature below -5°C = no dust possible
-- Enable "🧪 Simulation Mode" to test without physics
-
-#### 3. Road popup shows Yellow but panel shows Green
-
-Update to latest `map_script.js` - older versions didn't apply frozen ground override to all roads.
-
-#### 4. Duplicate hours in forecast table
-
-Update to latest `app.py` and `map_script.js` which include deduplication logic.
-
-#### 5. Weather data not updating
-
-Open-Meteo API may have temporary issues. System uses cached/default values as fallback.
-
-### Debug Commands
-
-Browser console:
-```javascript
-// Check current data
-console.log('Nowcast:', nowcastData);
-console.log('Frozen:', nowcastData?.base?.is_frozen);
-console.log('Override:', nowcastData?.base?.physics_override);
-
-// Check settings
-console.log('Manual mode:', manualOverrideActive);
-console.log('Settings:', globalSettings);
-```
-
----
-
-## File Structure
-
-```
-DustTool/
-├── app.py                          # FastAPI backend server
-├── index.html                      # Frontend HTML
-├── map_script.js                   # Frontend JavaScript
-├── nome.geojson                    # Road network GeoJSON
-├── nome_dust_ml_model_v2.py        # ML model training
-├── nome_dust_integrated_v2.py      # Integrated forecast system
-├── nome_dust_forecast_production.py # Road classification
-├── requirements.txt                # Python dependencies
-├── README.md                       # This documentation
-├── models/                         # Trained model files
-│   ├── classifier.joblib
-│   └── regressor.joblib
-├── NomeHourlyData.csv              # Historical PM10 data
-└── NomeDailyData.csv               # Daily aggregated data
-```
-
----
-
-## Dependencies
-
-```txt
-fastapi>=0.100.0
-uvicorn>=0.23.0
-pydantic>=2.0.0
-numpy>=1.24.0
-pandas>=2.0.0
-scikit-learn>=1.3.0
-lightgbm>=4.0.0
-joblib>=1.3.0
-requests>=2.31.0
-shapely>=2.0.0
-pyproj>=3.6.0
-rtree>=1.0.0
-```
-
----
-
-## Changelog
-
-### v2.1 (December 2025)
-- ✅ Fixed frozen ground physics override for ALL roads
-- ✅ Fixed duplicate hours in forecast table
-- ✅ Consolidated info panel (merged weather + AQI)
-- ✅ Added simulation mode toggle
-- ✅ Improved road popup with frozen status indicator
-- ✅ Added deduplication to forecast API and frontend
-
-### v2.0 (December 2025)
-- Complete ML model rewrite with LightGBM
-- Added uncertainty quantification (p10/p50/p90)
-- Integrated Open-Meteo weather API (no key required)
-- Added 24-hour forecast table view
-- Added manual override mode
-
-### v1.0 (Initial Release)
-- Basic dust prediction system
-- Historical data analysis
-- Simple risk classification
-
----
-
-## License
-
-MIT License - See LICENSE file for details.
-
----
-
-## Support
-
-For questions or issues:
-1. Check the [Troubleshooting](#troubleshooting) section
-2. Open a GitHub issue with:
-   - Browser console errors
-   - Screenshot of the issue
-   - Steps to reproduce
+`train.py` is deterministic: rerunning it, on any machine, reproduces `results/results.json` exactly (features are rounded to 9 decimals and LightGBM runs in deterministic mode with 4 threads).
+
+## Data and splits
+
+- PM10: ADEC Third Avenue monitor, hourly, Alaska Standard Time (UTC-9, no daylight saving).
+- Weather: Open-Meteo (temperature, humidity, dew point, precipitation, snowfall, wind, pressure), shifted from UTC to AKST.
+- Training: 2024-05-28 to 2025-06-30 (9,521 h). Calibration: 2025-07-01 to 2025-08-09 (959 h). Validation: 2025-08-10 to 2025-11-30 (2,536 h).
+
+## Validation results (2,536 hours)
+
+| | Value |
+|---|---|
+| AUC-ROC / average precision | 0.961 / 0.922 |
+| F1 / precision / recall at threshold 0.39 | 0.865 / 0.856 / 0.875 |
+| Brier score | 0.072 |
+| p50 MAE / RMSE | 28.8 / 120.2 µg/m³ |
+| p10-p90 coverage | 78.3% |
+
+Full results, baselines and the block-bootstrap intervals are in `results/results.json`.
+
+These are one-hour-ahead results. When a single forecast is issued and PM10 history is held fixed (`lead_time` in results.json, paper Table 10), AUC stays at 0.70-0.77 from 12 to 72 hours, but the probabilities are no better calibrated than a constant event-rate forecast and the 80% interval covers only 33-40% of hours. Multi-day probabilities need lead-specific models before they can be used as calibrated probabilities.
+
+## Physics guidance
+
+The event classifier is trained with LightGBM monotone constraints (`MONOTONE` in `nome_dust_model.py`): event probability cannot fall as wind or dryness increases, and cannot rise with humidity, rain or snow.
+Without them the classifier moved the wrong way in 18.6% of validation hours when wind was raised by 2 m/s and in 14.2% when humidity was raised by 15 points; with them, 0% and 0.3%.
+AUC and Brier score are unchanged and F1 is higher (0.844 to 0.865). LightGBM does not support monotone constraints for the quantile regressors.
+
+## Freeze-thaw override (off by default)
+
+The frozen-ground rule zeroes forecasts below -5 °C, scales them linearly from -5 to 2 °C, and zeroes them when the snow-cover flag is set.
+On the validation period it suppressed 154 observed dust-event hours and removed only 46 false alarms (MAE 28.8 to 38.9 µg/m³, coverage 78.3% to 52.5%).
+It is therefore disabled. To turn it on, set `APPLY_PHYSICS_OVERRIDE = True` in `nome_dust_model.py`.
+The map's "Simulation Mode" box still bypasses it when it is on.
+
+## Live forecasts
+
+For each request the app fetches the past 8 days and the next days of Open-Meteo weather and builds the 103 features.
+It holds the PM10 history fixed at the current hour, the same protocol as the paper's lead-time evaluation.
+Without recorded PM10 history the app assumes the current value (default 20 µg/m³, the record's median) for the past week.
+
+## API
+
+| Endpoint | Description |
+|---|---|
+| `GET /health` | Status and whether the model is loaded |
+| `GET /weather/{location}` | Current weather |
+| `GET /nowcast/latest` | Current conditions and road-level estimates |
+| `GET /forecast/24h`, `GET /forecast/{hours}` | Hourly forecast with p10/p50/p90 |
+| `GET /forecast/daily`, `GET /forecast/daily/{days}` | Daily summaries |
+| `GET /aqi/{location}` | AQI from the forecast |
+| `POST /predict/manual` | Forecast with manual road-condition settings |
+| `POST /predict` | Legacy prediction endpoint |
+
+## Limitations
+
+- One monitor: forecasts describe conditions at the Third Avenue site, and the road map is illustrative.
+- Live skill depends on Open-Meteo forecast accuracy; the paper's lead-time curve uses reanalysis.
+- Extreme hours above 200 µg/m³ are underpredicted.
+
+## Authors
+
+Irwing Vielma, Yiqi Zhao, Jun Zhuang. Department of Industrial and Systems Engineering, University at Buffalo.

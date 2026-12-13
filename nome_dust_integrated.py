@@ -12,13 +12,9 @@ import pandas as pd
 import requests
 import joblib
 
-# Import from v2 ML model
-from nome_dust_ml_model_v2 import (
-    DustClassifier,
-    PM10Regressor,
-    create_features,
-    MLConfig
-)
+# Model, features and physics switch shared with train.py
+import nome_dust_model as dm
+from nome_dust_model import DustModel
 
 # Import road classification (if available)
 try:
@@ -66,6 +62,9 @@ class IntegratedConfig:
     NOME_LON: float = -165.4064
     NOME_TZ: str = "America/Anchorage"
     
+    # Physics override (paper Eq. 2 + snow flag). Default comes from nome_dust_model.
+    APPLY_PHYSICS_OVERRIDE: bool = dm.APPLY_PHYSICS_OVERRIDE
+
     # Physics override thresholds
     FROZEN_TEMP_THRESHOLD: float = -5.0
     FROZEN_TRANSITION_LOW: float = -5.0
@@ -120,7 +119,9 @@ class RiskLevel(Enum):
 
 def apply_frozen_ground_override(temp_c: float, ml_probability: float, 
                                   ml_pm10: float, config: IntegratedConfig = CONFIG) -> Tuple[float, float, str]:
-    """Apply physics override for frozen ground conditions."""
+    """Apply physics override for frozen ground conditions (only when enabled)."""
+    if not config.APPLY_PHYSICS_OVERRIDE:
+        return ml_probability, ml_pm10, "normal"
     if temp_c is None:
         return ml_probability, ml_pm10, "no_temp_data"
     
@@ -171,41 +172,32 @@ class WeatherDataFetcher:
         return weather_df
     
     def _fetch_open_meteo(self, hours: int) -> Optional[pd.DataFrame]:
-        """Fetch from Open-Meteo API"""
+        """Fetch hourly weather from Open-Meteo (past 8 days + forecast), indexed in AKST.
+
+        The model's lag and rolling features need about a week of history.
+        """
         url = "https://api.open-meteo.com/v1/forecast"
         params = {
             'latitude': self.config.NOME_LAT,
             'longitude': self.config.NOME_LON,
-            'hourly': 'temperature_2m,relative_humidity_2m,wind_speed_10m,precipitation,soil_moisture_0_to_1cm',
-            'forecast_days': max(1, hours // 24 + 1),
-            'timezone': self.config.NOME_TZ,
-            'past_days': 2,
+            'hourly': dm.OPEN_METEO_HOURLY,
+            'forecast_days': min(16, max(2, hours // 24 + 2)),
+            'past_days': 8,
+            'timezone': 'GMT',
         }
-        
         try:
             response = requests.get(url, params=params, timeout=self.config.OPEN_METEO_TIMEOUT)
             response.raise_for_status()
-            data = response.json()
-            
-            hourly = data.get('hourly', {})
+            hourly = response.json().get('hourly', {})
             if not hourly:
                 return None
-            
-            timestamps = pd.to_datetime(hourly.get('time', []))
-            
-            df = pd.DataFrame({
-                'temp_c': hourly.get('temperature_2m', []),
-                'humidity': hourly.get('relative_humidity_2m', []),
-                'wind_speed': [w / 3.6 if w else None for w in hourly.get('wind_speed_10m', [])],
-                'precip': hourly.get('precipitation', []),
-                'soil_moisture': hourly.get('soil_moisture_0_to_1cm', []),
-            }, index=timestamps)
-            
-            df.index = df.index.tz_localize(self.config.NOME_TZ)
+            df = dm.weather_from_openmeteo(hourly)
             df.index.name = 'timestamp'
-            
-            return df.sort_index()
-            
+            # Convenience columns used for display
+            df['temp_c'] = df['temp']
+            df['humidity'] = df['rh']
+            df['wind_speed'] = df['wind'] / 3.6          # km/h -> m/s
+            return df
         except Exception as e:
             print(f"Open-Meteo fetch failed: {e}")
             return None
@@ -220,8 +212,7 @@ class IntegratedDustForecast:
     
     def __init__(self, config: IntegratedConfig = CONFIG):
         self.config = config
-        self.classifier = DustClassifier()
-        self.regressor = PM10Regressor()
+        self.model: Optional[DustModel] = None
         self.weather_fetcher = WeatherDataFetcher(config)
         self.road_classifier = None
         self.models_loaded = False
@@ -232,12 +223,11 @@ class IntegratedDustForecast:
     def load_models(self, model_dir: str):
         """Load trained ML models"""
         model_path = Path(model_dir)
-        self.classifier.load(model_path / 'classifier.joblib')
-        self.regressor.load(model_path / 'regressor.joblib')
+        self.model = DustModel.load(model_path / 'dust_model.joblib')
         self.models_loaded = True
-        print(f"ML models loaded from {model_dir}")
-        print(f"  Classifier features: {len(self.classifier.feature_names)}")
-        print(f"  Val AUC: {self.classifier.metrics.get('val_auc', 'N/A'):.3f}")
+        print(f"Model loaded from {model_dir}")
+        print(f"  Features: {len(self.model.feature_names)}  threshold: {self.model.threshold}")
+        print(f"  Val AUC: {self.model.metrics.get('val_auc', float('nan')):.3f}")
         
     def load_roads(self, geojson_path: str):
         """Load road network"""
@@ -263,14 +253,9 @@ class IntegratedDustForecast:
         print(f"  Got {len(weather_df)} hours of weather data")
         
         raw_temp_series = weather_df['temp_c'].copy()
-        weather_df = self._add_pm10_to_weather(weather_df, current_pm10)
-        
-        print("Creating features...")
-        feature_df = self._create_features(weather_df)
-        feature_df['_raw_temp_c'] = raw_temp_series.reindex(feature_df.index)
-        
+
         print("Generating predictions...")
-        predictions = self._generate_predictions(feature_df, hours)
+        predictions = self._generate_predictions(weather_df, hours, current_pm10)
         
         road_forecasts = []
         area_forecasts = []
@@ -284,9 +269,11 @@ class IntegratedDustForecast:
             'generated_at': datetime.now(timezone.utc).isoformat(),
             'forecast_hours': hours,
             'models': {
-                'classifier_val_auc': self.classifier.metrics.get('val_auc'),
-                'regressor_val_mae': self.regressor.metrics.get('val_mae'),
+                'classifier_val_auc': self.model.metrics.get('val_auc'),
+                'regressor_val_mae': self.model.metrics.get('val_mae'),
+                'decision_threshold': self.model.threshold,
             },
+            'physics_override_enabled': self.config.APPLY_PHYSICS_OVERRIDE,
             'current_conditions': current,
             'hourly_forecasts': predictions,
             'road_forecasts': road_forecasts[:1000],
@@ -427,7 +414,8 @@ class IntegratedDustForecast:
                 physics_status = 'frozen_ground'
             elif frozen_count > 0:
                 physics_status = f'partial_freeze_{frozen_count}h'
-            elif temp_mean is not None and temp_mean < self.config.FROZEN_TRANSITION_HIGH:
+            elif (self.config.APPLY_PHYSICS_OVERRIDE and temp_mean is not None
+                  and temp_mean < self.config.FROZEN_TRANSITION_HIGH):
                 physics_status = 'transition_zone'
             else:
                 physics_status = 'normal'
@@ -586,106 +574,70 @@ class IntegratedDustForecast:
 
         return aqi25, cat25, col25
     
-    def _add_pm10_to_weather(self, weather_df: pd.DataFrame, current_pm10: float = None) -> pd.DataFrame:
-        """Add PM10 column"""
-        df = weather_df.copy()
+    def _pm10_series(self, current_pm10: Optional[float], now_akst: pd.Timestamp) -> pd.Series:
+        """PM10 history up to the current hour (AKST).
+
+        Uses recorded history when available; otherwise assumes the current value
+        (default 20 ug/m3, the record's median) held over the past week.
+        """
+        hist = self._pm10_history.copy()
         if current_pm10 is not None:
-            df['PM10'] = current_pm10
-        else:
-            df['PM10'] = 20.0
-        df['PM25'] = df['PM10'] * self.config.PM25_FROM_PM10_RATIO
-        return df
-    
-    def _create_features(self, weather_df: pd.DataFrame) -> pd.DataFrame:
-        """Create ML features"""
-        df = weather_df.rename(columns={'temp_c': 'AT', 'humidity': 'RH'})
-        return create_features(df)
-    
-    def _generate_predictions(self, feature_df: pd.DataFrame, max_hours: int) -> List[Dict]:
-        """Generate predictions with physics override"""
+            hist.loc[now_akst] = float(current_pm10)
+        if hist.empty:
+            fill = 20.0 if current_pm10 is None else float(current_pm10)
+            idx = pd.date_range(now_akst - pd.Timedelta(hours=168), now_akst, freq='h')
+            hist = pd.Series(fill, index=idx)
+        return hist.sort_index()
+
+    def _generate_predictions(self, weather_df: pd.DataFrame, max_hours: int,
+                              current_pm10: Optional[float] = None) -> List[Dict]:
+        """Forecast hours 0..max_hours. PM10 features are frozen at the current hour."""
+        now_akst = (pd.Timestamp.now(tz='UTC').tz_localize(None)
+                    + pd.Timedelta(hours=dm.MONITOR_UTC_OFFSET_H)).floor('h')
+        issue = now_akst - pd.Timedelta(hours=1)
+        X = dm.forecast_features(weather_df, self._pm10_series(current_pm10, now_akst), issue, max_hours + 1)
+        if X.empty:
+            return []
+        prob, q = self.model.predict(X)
+        T = X['temp'].values
+        snow = X['is_snow_covered'].values.astype(int)
+        apply = self.config.APPLY_PHYSICS_OVERRIDE
+        g = dm.physics_factor(T, snow) if apply else np.ones(len(X))
+
         predictions = []
-        seen_horizons = set()
-        
-        now_nome = datetime.now(self.nome_tz).replace(minute=0, second=0, microsecond=0)
-        
-        for feat in self.classifier.feature_names + self.regressor.feature_names:
-            if feat not in feature_df.columns:
-                feature_df[feat] = 0
-        
-        for idx, row in feature_df.iterrows():
-            try:
-                ts = pd.Timestamp(idx)
-                
-                if ts.tzinfo is None:
-                    ts = ts.tz_localize(self.config.NOME_TZ)
-                
-                delta = ts - now_nome
-                horizon = round(delta.total_seconds() / 3600)
-                
-                if horizon < 0 or horizon > max_hours:
-                    continue
-                    
-                if horizon in seen_horizons:
-                    continue
-                seen_horizons.add(horizon)
-                
-                temp_c = row.get('_raw_temp_c', None)
-                if pd.isna(temp_c):
-                    temp_c = None
-                
-                X_class = pd.DataFrame([row[self.classifier.feature_names]]).fillna(0)
-                X_reg = pd.DataFrame([row[self.regressor.feature_names]]).fillna(0)
-                
-                ml_prob = float(self.classifier.predict_proba(X_class)[0])
-                ml_pm10, ml_lower, ml_upper = self.regressor.predict(X_reg)
-                ml_pm10, ml_lower, ml_upper = float(ml_pm10[0]), float(ml_lower[0]), float(ml_upper[0])
-                
-                adj_prob, adj_pm10, override_reason = apply_frozen_ground_override(
-                    temp_c, ml_prob, ml_pm10, self.config
-                )
-
-                # HARD PHYSICS OVERRIDES (order matters)
-                snow_cover = row.get('snow_cover', row.get('snow_cover_flag', 0))
-                ignore_frozen = bool(row.get('ignore_frozen', False))
-                is_frozen = temp_c is not None and temp_c < self.config.FROZEN_TEMP_THRESHOLD
-
-                if is_frozen and not ignore_frozen:
-                    adj_prob = 0.0
-                    adj_pm10 = 0.0
-                    override_reason = "frozen_ground"
-                elif snow_cover == 1 and not ignore_frozen:
-                    adj_prob = 0.0
-                    adj_pm10 = 0.0
-                    override_reason = "snow_covered"
-                
-                scale = adj_pm10 / ml_pm10 if ml_pm10 > 0 else (0 if override_reason == "frozen_ground" else 1)
-                adj_lower = ml_lower * scale
-                adj_upper = ml_upper * scale
-                
-                risk = self._determine_risk(adj_prob, adj_pm10, adj_upper)
-                
-                predictions.append({
-                    'timestamp': ts.isoformat(),
-                    'horizon_hours': horizon,
-                    'temperature_c': round(float(temp_c), 1) if temp_c is not None else None,
-                    'dust_probability': round(adj_prob, 3),
-                    'dust_probability_raw': round(ml_prob, 3),
-                    'pm10_predicted': round(adj_pm10, 1),
-                    'pm10_predicted_raw': round(ml_pm10, 1),
-                    'pm10_lower': round(adj_lower, 1),
-                    'pm10_upper': round(adj_upper, 1),
-                    'risk_level': risk.value,
-                    'physics_override': override_reason,
-                    'is_frozen': temp_c is not None and temp_c < self.config.FROZEN_TEMP_THRESHOLD,
-                })
-                
-            except Exception as e:
-                print(f"Prediction error at {idx}: {e}")
-                continue
-        
-        predictions.sort(key=lambda x: x['horizon_hours'])
+        for k, ts in enumerate(X.index):
+            t = float(T[k]) if not np.isnan(T[k]) else None
+            if not apply:
+                reason = "normal"
+            elif snow[k] == 1:
+                reason = "snow_covered"
+            elif t is not None and t < self.config.FROZEN_TEMP_THRESHOLD:
+                reason = "frozen_ground"
+            elif t is not None and t < self.config.FROZEN_TRANSITION_HIGH:
+                reason = f"partial_thaw_{g[k]:.2f}"
+            else:
+                reason = "normal"
+            pm10, lo, hi = q['p50'][k] * g[k], q['p10'][k] * g[k], q['p90'][k] * g[k]
+            p = float(prob[k])
+            ts_local = (ts - pd.Timedelta(hours=dm.MONITOR_UTC_OFFSET_H)).tz_localize('UTC').tz_convert(self.config.NOME_TZ)
+            predictions.append({
+                'timestamp': ts_local.isoformat(),
+                'horizon_hours': int(round((ts - now_akst) / pd.Timedelta(hours=1))),
+                'temperature_c': round(t, 1) if t is not None else None,
+                'dust_probability': round(p, 3),
+                'dust_probability_raw': round(p, 3),
+                'dust_event_predicted': bool(p >= self.model.threshold),
+                'pm10_predicted': round(float(pm10), 1),
+                'pm10_predicted_raw': round(float(q['p50'][k]), 1),
+                'pm10_lower': round(float(lo), 1),
+                'pm10_upper': round(float(hi), 1),
+                'risk_level': self._determine_risk(p, float(pm10), float(hi)).value,
+                'physics_override': reason,
+                # True only when the frozen-ground override actually zeroed this hour
+                'is_frozen': bool(apply and reason in ("frozen_ground", "snow_covered")),
+            })
         return predictions
-    
+
     def _determine_risk(self, dust_prob: float, pm10: float, pm10_upper: float) -> RiskLevel:
         """Determine risk level for hourly prediction using PM10 + probability."""
         effective = (
@@ -708,20 +660,20 @@ class IntegratedDustForecast:
     
     def _get_current_conditions(self, weather_df: pd.DataFrame, raw_temp: pd.Series) -> Dict:
         """Get current conditions"""
-        now = datetime.now(self.nome_tz).replace(minute=0, second=0, microsecond=0)
-        
         if len(weather_df) == 0:
             return {}
-        
-        try:
-            closest_idx = abs(weather_df.index - now).argmin()
-        except:
-            closest_idx = 0
-            
+
+        # weather_df is indexed in AKST without tz info; compare in the same frame
+        now_akst = (pd.Timestamp.now(tz='UTC').tz_localize(None)
+                    + pd.Timedelta(hours=dm.MONITOR_UTC_OFFSET_H)).floor('h')
+        closest_idx = int(np.abs((weather_df.index - now_akst) / pd.Timedelta(hours=1)).argmin())
+
         current = weather_df.iloc[closest_idx]
         temp_c = raw_temp.iloc[closest_idx] if closest_idx < len(raw_temp) else None
         
-        if temp_c is not None and not pd.isna(temp_c):
+        if not self.config.APPLY_PHYSICS_OVERRIDE:
+            physics_status = "normal"
+        elif temp_c is not None and not pd.isna(temp_c):
             if temp_c < self.config.FROZEN_TEMP_THRESHOLD:
                 physics_status = "frozen_ground"
             elif temp_c < self.config.FROZEN_TRANSITION_HIGH:
@@ -732,11 +684,12 @@ class IntegratedDustForecast:
             physics_status = "unknown"
         
         return {
-            'timestamp': str(weather_df.index[closest_idx]),
+            'timestamp': (weather_df.index[closest_idx] - pd.Timedelta(hours=dm.MONITOR_UTC_OFFSET_H))
+                         .tz_localize('UTC').tz_convert(self.config.NOME_TZ).isoformat(),
             'temperature_c': round(float(temp_c), 1) if pd.notna(temp_c) else None,
             'humidity_pct': round(float(current.get('humidity', 70)), 0),
             'wind_speed_mps': round(float(current.get('wind_speed', 0)), 1) if pd.notna(current.get('wind_speed')) else None,
-            'is_frozen': temp_c is not None and temp_c < self.config.FROZEN_TEMP_THRESHOLD,
+            'is_frozen': physics_status == "frozen_ground",
             'physics_status': physics_status,
         }
     
@@ -836,7 +789,7 @@ def main():
     args = parser.parse_args()
     
     print("="*70)
-    print("NOME DUST FORECAST - INTEGRATED SYSTEM v3 (Daily Forecast)")
+    print("NOME DUST FORECAST - INTEGRATED SYSTEM (Daily Forecast)")
     print("="*70)
     
     forecast = IntegratedDustForecast()
